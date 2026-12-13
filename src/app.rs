@@ -310,7 +310,9 @@ impl App {
             etag: None,
             base: None,
             recurrence: None,
-            time_zone: None,
+            // Pinned to this computer's zone, as macOS Calendar does; Floating
+            // is still a choice in the editor.
+            time_zone: crate::recurrence::local_zone_name(),
             conference: None,
         };
         self.finish_editor(Outcome::Done);
