@@ -343,27 +343,198 @@ fn when_details(ed: &Editor) -> Vec<String> {
 const DATE_BUTTON: Vec2 = Vec2::new(112.0, 26.0);
 const TIME_BUTTON: Vec2 = Vec2::new(80.0, 26.0);
 
-/// A button showing the time that drops down a list of 15-minute slots.
-/// (A plain button rather than an egui ComboBox: ComboBox ignores the row's
-/// vertical centering, so it sat out of line with the date button beside it.)
-fn time_button(ui: &mut egui::Ui, id: &str, t: &mut NaiveTime) {
-    let resp = ui.add_sized(TIME_BUTTON, egui::Button::new(fmt_time(*t)));
-    let popup_id = ui.make_persistent_id(id);
-    if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(popup_id));
-    }
-    egui::popup::popup_below_widget(ui, popup_id, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-        ui.set_min_width(TIME_BUTTON.x);
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-            for q in 0..96 {
-                let slot = NaiveTime::from_hms_opt(q / 4, (q % 4) * 15, 0).unwrap();
-                ui.selectable_value(t, slot, fmt_time(slot));
-            }
-        });
-    });
+/// One part of a [`time_field`]: the hour, the minute, or (on a 12-hour
+/// clock) AM/PM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TimePart {
+    Hour,
+    Minute,
+    AmPm,
 }
 
-/// A button that drops down a menu, built like [`time_button`]. The menu
+/// The digits typed so far into a part of a time field, and the number
+/// they make. Typing "1" then "6" into the hour gives 1, then 16; a digit
+/// that can only start a one-digit number ("7" in the hour) is complete on
+/// its own. Returns the new value and whether the part is complete, so the
+/// field moves on to the next part.
+fn type_digit(typed: &mut String, digit: u32, max: u32) -> (u32, bool) {
+    typed.push(char::from_digit(digit, 10).unwrap());
+    let mut value: u32 = typed.parse().unwrap();
+    if value > max {
+        // "25" is no hour: start again from the "5".
+        typed.clear();
+        typed.push(char::from_digit(digit, 10).unwrap());
+        value = digit;
+    }
+    let complete = typed.len() >= 2 || value * 10 > max;
+    if complete {
+        typed.clear();
+    }
+    (value, complete)
+}
+
+/// `t` with its hour set from what was typed in the hour part: 0–23, or
+/// 1–12 on a 12-hour clock, which keeps the time's AM/PM.
+fn with_hour(t: NaiveTime, typed: u32) -> NaiveTime {
+    use chrono::Timelike;
+    let h = if CLOCK_24H { typed } else { typed % 12 + if t.hour() >= 12 { 12 } else { 0 } };
+    t.with_hour(h).unwrap()
+}
+
+/// `t` moved one step up or down in one of its parts, wrapping around
+/// (59 minutes goes to 00, within the same hour).
+fn step_part(t: NaiveTime, part: TimePart, up: bool) -> NaiveTime {
+    use chrono::Timelike;
+    let step = |v: u32, n: u32| if up { (v + 1) % n } else { (v + n - 1) % n };
+    match part {
+        TimePart::Hour => t.with_hour(step(t.hour(), 24)).unwrap(),
+        TimePart::Minute => t.with_minute(step(t.minute(), 60)).unwrap(),
+        TimePart::AmPm => t.with_hour((t.hour() + 12) % 24).unwrap(),
+    }
+}
+
+/// A time field that is typed into, like macOS Calendar's: the hour and
+/// the minute (and AM/PM) are separate parts, each selected with a click
+/// or Tab. Typing digits sets the selected part, moving on to the minute
+/// once the hour is complete ("16" then "15" gives 16:15); the arrow keys
+/// step the selected part up and down, or move between the parts.
+fn time_field(ui: &mut egui::Ui, id: &str, t: &mut NaiveTime) {
+    use chrono::Timelike;
+    let parts: &[TimePart] = if CLOCK_24H { &[TimePart::Hour, TimePart::Minute] } else { &[TimePart::Hour, TimePart::Minute, TimePart::AmPm] };
+    let base = ui.make_persistent_id(id);
+    let part_id = |part: TimePart| base.with(part as u8);
+    let typed_id = base.with("typed");
+
+    let (rect, _) = ui.allocate_exact_size(TIME_BUTTON, Sense::hover());
+    let text = |t: NaiveTime, part: TimePart| match part {
+        TimePart::Hour if CLOCK_24H => format!("{:02}", t.hour()),
+        TimePart::Hour => t.hour12().1.to_string(),
+        TimePart::Minute => format!("{:02}", t.minute()),
+        TimePart::AmPm => (if t.hour() >= 12 { "PM" } else { "AM" }).to_owned(),
+    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galleys: Vec<_> = parts.iter().map(|&part| ui.painter().layout_no_wrap(text(*t, part), font.clone(), Color32::PLACEHOLDER)).collect();
+    let colon = ui.painter().layout_no_wrap(":".into(), font.clone(), Color32::PLACEHOLDER);
+    let space = ui.painter().layout_no_wrap(" ".into(), font, Color32::PLACEHOLDER);
+    let pad = 2.0;
+    let gap = |i: usize| if i == 1 { colon.size().x } else { space.size().x };
+    let width: f32 = galleys.iter().map(|g| g.size().x + 2.0 * pad).sum::<f32>() + (1..parts.len()).map(gap).sum::<f32>();
+
+    // Each part is its own focusable widget, so Tab moves through them.
+    let mut x = rect.center().x - width / 2.0;
+    let mut part_rects = Vec::new();
+    for (i, g) in galleys.iter().enumerate() {
+        if i > 0 {
+            x += gap(i);
+        }
+        let r = Rect::from_center_size(Pos2::new(x + g.size().x / 2.0 + pad, rect.center().y), Vec2::new(g.size().x + 2.0 * pad, g.size().y + 2.0));
+        part_rects.push(r);
+        x += r.width();
+    }
+    let mut focused = None;
+    let mut any_hovered = false;
+    for (i, &part) in parts.iter().enumerate() {
+        // A click anywhere in the field's box selects the nearest part.
+        let hit = Rect::from_x_y_ranges(
+            if i == 0 { rect.left() } else { part_rects[i].left() - gap(i) / 2.0 }..=if i + 1 == parts.len() { rect.right() } else { part_rects[i].right() + gap(i + 1) / 2.0 },
+            rect.y_range(),
+        );
+        let resp = ui.interact(hit, part_id(part), Sense::click());
+        any_hovered |= resp.hovered();
+        if resp.is_pointer_button_down_on() && !resp.has_focus() {
+            resp.request_focus();
+        }
+        if resp.gained_focus() {
+            ui.data_mut(|d| d.remove::<String>(typed_id));
+        }
+        if resp.has_focus() {
+            focused = Some(i);
+            // Keep the arrow keys for this field rather than egui moving
+            // focus with them.
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
+            ui.memory_mut(|m| m.set_focus_lock_filter(part_id(part), filter));
+        }
+    }
+
+    if let Some(i) = focused {
+        let part = parts[i];
+        let digits = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let none = egui::Modifiers::NONE;
+        let (digit, up, down, left, right, am, pm) = ui.input_mut(|inp| {
+            (
+                digits.iter().position(|&k| inp.consume_key(none, k)),
+                inp.consume_key(none, Key::ArrowUp),
+                inp.consume_key(none, Key::ArrowDown),
+                inp.consume_key(none, Key::ArrowLeft),
+                inp.consume_key(none, Key::ArrowRight),
+                inp.consume_key(none, Key::A),
+                inp.consume_key(none, Key::P),
+            )
+        });
+        let mut next = None;
+        if let Some(d) = digit.filter(|_| part != TimePart::AmPm) {
+            let mut typed = ui.data_mut(|data| data.get_temp::<String>(typed_id).unwrap_or_default());
+            let max = match part {
+                TimePart::Hour if CLOCK_24H => 23,
+                TimePart::Hour => 12,
+                _ => 59,
+            };
+            let (value, complete) = type_digit(&mut typed, d as u32, max);
+            *t = match part {
+                TimePart::Hour => with_hour(*t, value),
+                _ => t.with_minute(value).unwrap(),
+            };
+            ui.data_mut(|data| data.insert_temp(typed_id, typed));
+            if complete && i + 1 < parts.len() {
+                next = Some(i + 1);
+            }
+        }
+        if up || down {
+            *t = step_part(*t, part, up);
+            ui.data_mut(|d| d.remove::<String>(typed_id));
+        }
+        if !CLOCK_24H && (am || pm) && (t.hour() >= 12) == am {
+            *t = step_part(*t, TimePart::AmPm, true);
+        }
+        if left && i > 0 {
+            next = Some(i - 1);
+        }
+        if right && i + 1 < parts.len() {
+            next = Some(i + 1);
+        }
+        if let Some(n) = next {
+            ui.memory_mut(|m| m.request_focus(part_id(parts[n])));
+            focused = Some(n);
+        }
+    }
+
+    // Drawn like a button, with the selected part highlighted.
+    let visuals = if focused.is_some() {
+        ui.visuals().widgets.active
+    } else if any_hovered {
+        ui.visuals().widgets.hovered
+    } else {
+        ui.visuals().widgets.inactive
+    };
+    let painter = ui.painter();
+    painter.rect(rect, visuals.rounding, visuals.weak_bg_fill, visuals.bg_stroke);
+    let selection = ui.visuals().selection;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    for (i, &part) in parts.iter().enumerate() {
+        let selected = focused == Some(i);
+        if selected {
+            painter.rect_filled(part_rects[i], 3.0, selection.bg_fill);
+        }
+        let color = if selected { selection.stroke.color } else { visuals.text_color() };
+        painter.text(part_rects[i].center(), Align2::CENTER_CENTER, text(*t, part), font.clone(), color);
+        if i == 1 {
+            let x = (part_rects[0].right() + part_rects[1].left()) / 2.0;
+            painter.text(Pos2::new(x, rect.center().y), Align2::CENTER_CENTER, ":", font.clone(), visuals.text_color());
+        }
+    }
+}
+
+/// A button that drops down a menu. The menu
 /// closes when one of its items is clicked.
 fn menu_button(ui: &mut egui::Ui, id: &str, label: &str, size: Vec2, menu: impl FnOnce(&mut egui::Ui)) {
     let resp = ui.add_sized(size, egui::Button::new(label).truncate());
@@ -1142,7 +1313,7 @@ pub fn form(ui: &mut egui::Ui, ed: &mut Editor, store: &Store, p: &Palette) -> O
                     ui.horizontal(|ui| {
                         date_button(ui, &format!("{id}-date"), date, p);
                         if !ed.draft.all_day {
-                            time_button(ui, &format!("{id}-time"), time);
+                            time_field(ui, &format!("{id}-time"), time);
                         }
                     });
                     ui.end_row();
@@ -1308,6 +1479,39 @@ pub fn inspector(ui: &mut egui::Ui, ed: &mut Editor, store: &Store, p: &Palette)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_time_parts() {
+        let typed = |keys: &str, max: u32| {
+            let mut buf = String::new();
+            keys.chars().map(|c| type_digit(&mut buf, c.to_digit(10).unwrap(), max)).collect::<Vec<_>>()
+        };
+        // "16" in the hour: 1, then 16, complete.
+        assert_eq!(typed("16", 23), vec![(1, false), (16, true)]);
+        // A digit that can't start a two-digit hour is complete at once.
+        assert_eq!(typed("7", 23), vec![(7, true)]);
+        // "25" is no hour: the "5" starts again.
+        assert_eq!(typed("25", 23), vec![(2, false), (5, true)]);
+        // Minutes: "15", and "7" alone is :07.
+        assert_eq!(typed("15", 59), vec![(1, false), (15, true)]);
+        assert_eq!(typed("7", 59), vec![(7, true)]);
+        // After a complete part, typing starts over.
+        assert_eq!(typed("1609", 23), vec![(1, false), (16, true), (0, false), (9, true)]);
+        // A 12-hour clock's hour: "1" waits for "12", "2" is complete.
+        assert_eq!(typed("12", 12), vec![(1, false), (12, true)]);
+        assert_eq!(typed("2", 12), vec![(2, true)]);
+    }
+
+    #[test]
+    fn stepping_time_parts() {
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(step_part(t(23, 59), TimePart::Hour, true), t(0, 59));
+        assert_eq!(step_part(t(0, 0), TimePart::Minute, false), t(0, 59));
+        assert_eq!(step_part(t(16, 15), TimePart::AmPm, true), t(4, 15));
+        if CLOCK_24H {
+            assert_eq!(with_hour(t(9, 30), 16), t(16, 30));
+        }
+    }
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, 0).unwrap()
